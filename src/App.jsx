@@ -41,6 +41,10 @@ function App() {
   const [reportSearch, setReportSearch] = useState('');
 
   const [classes, setClasses] = useState([]);
+  const [teachers, setTeachers] = useState([]);
+  const [newClass, setNewClass] = useState({ name: '', section: 'A', academic_year: '2026-2027' });
+  const [newSubject, setNewSubject] = useState({ name: '', code: '', class_id: '', teacher_id: '' });
+  const [academicSaving, setAcademicSaving] = useState(false);
   const [studentInfo, setStudentInfo] = useState(null);
   const [profileName, setProfileName] = useState('');
   const [profileRoll, setProfileRoll] = useState('');
@@ -149,10 +153,18 @@ useEffect(() => {
   async function loadData(p = profile) {
     if (!supabase || !p) return;
     setError('');
-    const { data: subjectRows, error: sErr } = await supabase.from('subjects')
+    let teacherId = null;
+    if (p.role === 'teacher') {
+      const { data: teacherRow, error: teacherError } = await supabase.from('teachers').select('id').eq('profile_id', p.id).maybeSingle();
+      if (teacherError) setError(teacherError.message);
+      teacherId = teacherRow?.id || null;
+    }
+    const { data: allSubjectRows, error: sErr } = await supabase.from('subjects')
       .select('id, name, code, class_id, teacher_id').order('name');
     if (sErr) setError(sErr.message);
-    setSubjects(subjectRows || []);
+    const subjectRows = p.role === 'teacher' ? (allSubjectRows || []).filter(s => s.teacher_id === teacherId) : (allSubjectRows || []);
+    setSubjects(subjectRows);
+    if (p.role === 'teacher' && !teacherId) setNotice('Your teacher account is not linked to a teacher record yet. Ask the admin to re-save your teacher role.');
     if (p.role === 'teacher' || p.role === 'admin') {
       const { data: studentRows, error: stErr } = await supabase.from('students')
         .select('id, roll_number, class_id, classes(name, section, academic_year), profiles!students_profile_id_fkey(id, full_name, email)')
@@ -167,8 +179,12 @@ useEffect(() => {
     if (p.role === 'admin') {
       const { data: people, error: pErr } = await supabase.from('profiles').select('id, full_name, email, role').order('full_name');
       if (!pErr) setAdminUsers(people || []); else setError(pErr.message);
-      const { data: classRows } = await supabase.from('classes').select('id, name, section, academic_year').order('name');
+      const { data: classRows, error: classError } = await supabase.from('classes').select('id, name, section, academic_year').order('name');
+      if (classError) setError(classError.message);
       setClasses(classRows || []);
+      const { data: teacherRows, error: teachersError } = await supabase.from('teachers').select('id, profile_id, profiles!teachers_profile_id_fkey(full_name, email)').order('created_at');
+      if (teachersError) setError(teachersError.message);
+      setTeachers((teacherRows || []).map(t => ({ ...t, full_name: t.profiles?.full_name || 'Teacher', email: t.profiles?.email || '' })));
     }
     if (p.role === 'student') {
       const { data: classRows, error: classError } = await supabase.from('classes').select('id, name, section, academic_year').order('name');
@@ -317,18 +333,23 @@ async function saveStudentProfile() {
       setError(rosterError.message);
       return;
     }
+    const teacherResult = await supabase.from('teachers').select('id').eq('profile_id', profile.id).maybeSingle();
+    if (teacherResult.error) { setError(teacherResult.error.message); return; }
+    const assignedSubjectIds = subjects.filter(s => s.teacher_id === teacherResult.data?.id).map(s => s.id);
+    const assignedClassIds = subjects.filter(s => s.teacher_id === teacherResult.data?.id).map(s => s.class_id);
     const latestRoster = (studentRows || []).map(s => ({
       ...s, full_name: s.profiles?.full_name || 'Student', email: s.profiles?.email || '',
       profile_id: s.profiles?.id, class_name: s.classes?.name || 'Not assigned',
       section: s.classes?.section || '', academic_year: s.classes?.academic_year || ''
     }));
-    setRoster(latestRoster);
+    const scopedRoster = latestRoster.filter(s => assignedClassIds.includes(s.class_id));
+    setRoster(scopedRoster);
 
     // Give newly eligible students a default status without overwriting marks
     // the teacher has already changed during the current session.
     const subject = subjects.find(s => s.id === selectedSubject);
-    const eligibleIds = latestRoster
-      .filter(s => !subject?.class_id || s.class_id === subject.class_id)
+    const eligibleIds = scopedRoster
+      .filter(s => assignedSubjectIds.includes(subject?.id) && (!subject?.class_id || s.class_id === subject.class_id))
       .map(s => s.id);
     setAttendance(previous => {
       const next = { ...previous };
@@ -342,6 +363,7 @@ async function saveStudentProfile() {
   async function loadRegister() {
     if (!selectedSubject || !selectedDate || !supabase) return;
     const subject = subjects.find(s => s.id === selectedSubject);
+    if (!subject) { setError('Select your assigned subject first.'); return; }
     const { data: studentRows, error: rosterError } = await supabase.from('students')
       .select('id, roll_number, class_id, classes(name, section, academic_year), profiles!students_profile_id_fkey(id, full_name, email)')
       .order('roll_number');
@@ -352,7 +374,8 @@ async function saveStudentProfile() {
       section: s.classes?.section || '', academic_year: s.classes?.academic_year || ''
     }));
     setRoster(latestRoster);
-    const eligible = latestRoster.filter(s => !subject?.class_id || s.class_id === subject.class_id);
+    if (profile?.role === 'teacher' && !subjects.some(s => s.id === selectedSubject)) { setError('You can only load attendance for your assigned subject.'); return; }
+    const eligible = latestRoster.filter(s => (!subject?.class_id || s.class_id === subject.class_id) && (profile?.role !== 'teacher' || subject?.teacher_id));
     setAttendance(Object.fromEntries(eligible.map(s => [s.id,'present'])));
     const { data, error: attendanceError } = await supabase.from('attendance').select('student_id,status')
       .eq('subject_id',selectedSubject).eq('attendance_date',selectedDate);
@@ -362,7 +385,8 @@ async function saveStudentProfile() {
   async function saveAttendance() {
     if (!supabase || !selectedSubject) return;
     setSaving(true); setError(''); setNotice('');
-    const rows = roster.filter(s => attendance[s.id]).map(s => ({
+    if (profile?.role === 'teacher' && !subjects.some(s => s.id === selectedSubject)) { setSaving(false); setError('You are not assigned to this subject.'); return; }
+    const rows = roster.filter(s => attendance[s.id] && (profile?.role !== 'teacher' || subjects.find(x => x.id === selectedSubject)?.class_id === s.class_id)).map(s => ({
       student_id:s.id, subject_id:selectedSubject, attendance_date:selectedDate,
       status:attendance[s.id], marked_by:profile.id
     }));
@@ -373,8 +397,44 @@ async function saveStudentProfile() {
   }
   async function changeRole(person, nextRole) {
     const { error } = await supabase.from('profiles').update({role:nextRole}).eq('id',person.id);
-    if (error) setError(error.message);
-    else { setNotice(`Updated ${person.email} to ${nextRole}.`); await loadData(); }
+    if (error) { setError(error.message); return; }
+    if (nextRole === 'teacher') {
+      const { data: existing } = await supabase.from('teachers').select('id').eq('profile_id', person.id).maybeSingle();
+      if (!existing) {
+        const { error: insertError } = await supabase.from('teachers').insert({ profile_id: person.id });
+        if (insertError) { setError(insertError.message); return; }
+      }
+    } else if (person.role === 'teacher') {
+      const { error: deleteError } = await supabase.from('teachers').delete().eq('profile_id', person.id);
+      if (deleteError) { setError(deleteError.message); return; }
+    }
+    setNotice(`Updated ${person.email} to ${nextRole}.`); await loadData();
+  }
+
+  async function addClass() {
+    if (!newClass.name.trim() || !newClass.section.trim() || !newClass.academic_year.trim()) { setError('Enter class name, section, and academic year.'); return; }
+    setAcademicSaving(true); setError('');
+    const { error } = await supabase.from('classes').insert({ name:newClass.name.trim(), section:newClass.section.trim(), academic_year:newClass.academic_year.trim() });
+    setAcademicSaving(false);
+    if (error) { setError(error.code === '23505' ? 'That class and section already exists for this academic year.' : error.message); return; }
+    setNewClass({ name:'', section:'A', academic_year:newClass.academic_year });
+    setNotice('Class section added.'); await loadData();
+  }
+
+  async function addSubject() {
+    if (!newSubject.name.trim() || !newSubject.code.trim() || !newSubject.class_id) { setError('Enter subject name, code, and class section.'); return; }
+    setAcademicSaving(true); setError('');
+    const { error } = await supabase.from('subjects').insert({ name:newSubject.name.trim(), code:newSubject.code.trim(), class_id:newSubject.class_id, teacher_id:newSubject.teacher_id || null });
+    setAcademicSaving(false);
+    if (error) { setError(error.code === '23505' ? 'That subject code already exists, or this teacher already has a subject assigned.' : error.message); return; }
+    setNewSubject({ name:'', code:'', class_id:'', teacher_id:'' });
+    setNotice('Subject created and teacher assignment saved.'); await loadData();
+  }
+
+  async function assignTeacher(subjectId, teacherId) {
+    const { error } = await supabase.from('subjects').update({ teacher_id:teacherId || null }).eq('id', subjectId);
+    if (error) { setError(error.code === '23505' ? 'This teacher already has another subject. Each teacher can have only one subject.' : error.message); return; }
+    setNotice('Teacher assignment updated.'); await loadData();
   }
 
   async function removePortalAccess(person) {
@@ -496,7 +556,7 @@ async function saveStudentProfile() {
           </div>
         </div>}
 
-        {active==='subjects'&&role==='admin'&&<div className="panel"><div className="panel-head"><div><h2>Subjects & classes</h2><p>Current subjects and class groups configured in Supabase.</p></div></div><div className="table-wrap"><table><thead><tr><th>Subject</th><th>Code</th><th>Class ID</th><th>Assigned teacher ID</th></tr></thead><tbody>{subjects.map(s=><tr key={s.id}><td>{s.name}</td><td>{s.code}</td><td>{s.class_id||'—'}</td><td>{s.teacher_id||'—'}</td></tr>)}</tbody></table>{!subjects.length&&<Empty text="No subjects yet. Add subjects in the Supabase subjects table."/>}</div></div>}
+        {active==='subjects'&&role==='admin'&&<div className="panel"><div className="panel-head"><div><h2>Subjects & classes</h2><p>Create multiple sections and assign one subject to each teacher.</p></div></div><div className="filters"><label>Class / year<input value={newClass.name} onChange={e=>setNewClass(v=>({...v,name:e.target.value}))} placeholder="e.g. E1 CSE" /></label><label>Section<input value={newClass.section} onChange={e=>setNewClass(v=>({...v,section:e.target.value}))} placeholder="A, B, C..." /></label><label>Academic year<input value={newClass.academic_year} onChange={e=>setNewClass(v=>({...v,academic_year:e.target.value}))} /></label><button className="btn-primary" disabled={academicSaving} onClick={addClass}>Add section</button></div><div className="filters"><label>Subject name<input value={newSubject.name} onChange={e=>setNewSubject(v=>({...v,name:e.target.value}))} placeholder="e.g. Mathematics" /></label><label>Subject code<input value={newSubject.code} onChange={e=>setNewSubject(v=>({...v,code:e.target.value}))} placeholder="e.g. MA101" /></label><label>Class / section<select value={newSubject.class_id} onChange={e=>setNewSubject(v=>({...v,class_id:e.target.value}))}><option value="">Select class section</option>{classes.map(cl=><option key={cl.id} value={cl.id}>{cl.name} - {cl.section} ({cl.academic_year})</option>)}</select></label><label>Assign teacher<select value={newSubject.teacher_id} onChange={e=>setNewSubject(v=>({...v,teacher_id:e.target.value}))}><option value="">Leave unassigned</option>{teachers.map(t=><option key={t.id} value={t.id}>{t.full_name} ({t.email})</option>)}</select></label><button className="btn-primary" disabled={academicSaving} onClick={addSubject}>Add subject</button></div><div className="table-wrap"><table><thead><tr><th>Subject</th><th>Code</th><th>Class / Section</th><th>Assigned teacher (one subject max)</th></tr></thead><tbody>{subjects.map(s=><tr key={s.id}><td>{s.name}</td><td>{s.code}</td><td>{classes.find(c=>c.id===s.class_id)?.name || '—'}{classes.find(c=>c.id===s.class_id)?.section ? ` - ${classes.find(c=>c.id===s.class_id).section}` : ''}</td><td><select value={s.teacher_id||''} onChange={e=>assignTeacher(s.id,e.target.value)}><option value=''>Unassigned</option>{teachers.map(t=><option key={t.id} value={t.id}>{t.full_name} ({t.email})</option>)}</select></td></tr>)}</tbody></table>{!subjects.length&&<Empty text="No subjects yet. Add subjects in the Supabase subjects table."/>}</div></div>}
         <footer className="footer"><span>© {new Date().getFullYear()} Attendly</span><span><ShieldCheck size={14}/> Role-based access enabled</span></footer>
       </div>
     </main>
