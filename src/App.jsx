@@ -125,7 +125,7 @@ useEffect(() => {
       window.clearInterval(timer);
       supabase.removeChannel(channel);
     };
-  }, [profile?.role, profile?.id]);
+  }, [profile?.role, profile?.id, subjects, selectedSubject]);
 
   useEffect(() => {
     if (!session?.user) return;
@@ -258,8 +258,8 @@ async function loadAdminReports() {
   const [studentStats, setStudentStats] = useState([]);
   const currentSubjects = useMemo(() => {
     if (role === 'student') return studentStats;
-    return demoSubjects;
-  }, [role, studentStats]);
+    return (subjects || []).map(s => ({ ...s, present: 0, total: 0 }));
+  }, [role, studentStats, subjects]);
   const totalPresent = currentSubjects.reduce((n,s)=>n+s.present,0);
   const totalClasses = currentSubjects.reduce((n,s)=>n+s.total,0);
   const overall = pct(totalPresent,totalClasses);
